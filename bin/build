@@ -5,9 +5,17 @@ cargo build --release --locked
 mkdir -p build-native
 cd build-native
 qmake6 ../native/plugin.pro
-make -j2
-"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
-  -Wl,-z,relro,-z,now ../native/startup.c \
+make -j"$(nproc)"
+extra_cflags=(-O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2)
+if [ -n "${CFLAGS:-}" ]; then
+  read -r -a extra_cflags <<< "$CFLAGS"
+fi
+extra_ldflags=()
+if [ -n "${LDFLAGS:-}" ]; then
+  read -r -a extra_ldflags <<< "$LDFLAGS"
+fi
+"${CC:-cc}" -std=c11 "${extra_cflags[@]}" -Wall -Wextra -Werror -fPIC -shared \
+  "${extra_ldflags[@]}" -Wl,-z,relro,-z,now ../native/startup.c \
   -o ../qml/Omarchy/Pinentry/libpinentrystartup.so
 cd ..
 cp target/release/pinentry-omarchy ./pinentry-omarchy

@@ -13,15 +13,17 @@ fn preload_restores_exec_reset_protections_before_ui_initialization() {
         r#"
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 __attribute__((constructor)) static void observe_startup(void) {
     struct rlimit core;
     if (getrlimit(RLIMIT_CORE, &core) != 0) _Exit(2);
     int (*ready)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "pinentry_startup_ready");
-    printf("%d %d %d %d\n", prctl(PR_GET_DUMPABLE),
+    printf("%d %d %d %d %d\n", prctl(PR_GET_DUMPABLE),
         prctl(PR_GET_NO_NEW_PRIVS, 0UL, 0UL, 0UL, 0UL),
-        core.rlim_cur == 0 && core.rlim_max == 0, ready ? ready() : 0);
+        core.rlim_cur == 0 && core.rlim_max == 0, ready ? ready() : 0,
+        getenv("LD_PRELOAD") == NULL);
 }
 int main(void) { return 0; }
 "#,
@@ -72,5 +74,5 @@ int main(void) { return 0; }
         .output()
         .unwrap();
     assert!(guarded.status.success());
-    assert_eq!(guarded.stdout, b"0 1 1 1\n");
+    assert_eq!(guarded.stdout, b"0 1 1 1 1\n");
 }

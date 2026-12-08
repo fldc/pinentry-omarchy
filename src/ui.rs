@@ -80,6 +80,9 @@ pub unsafe extern "C" fn pe_close(session: *mut Session) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_metadata(session: *const Session) -> *const c_char {
+    if session.is_null() {
+        return std::ptr::null();
+    }
     // SAFETY: Qt keeps the handle alive while copying non-secret metadata.
     unsafe { (*session).metadata.as_ptr() }
 }
@@ -91,7 +94,7 @@ pub unsafe extern "C" fn pe_insert(
     data: *const u8,
     length: usize,
 ) -> bool {
-    if field > 1 {
+    if session.is_null() || field > 1 {
         return false;
     }
     // SAFETY: Qt exclusively borrows its live session on the GUI thread.
@@ -99,8 +102,12 @@ pub unsafe extern "C" fn pe_insert(
     if session.submitted || session.rejected[field] {
         return false;
     }
-    let accepted = length <= crate::secure::MAX_SECRET && {
-        // SAFETY: Qt lends a live UTF-8 buffer for the indicated length.
+    let accepted = if length == 0 {
+        true
+    } else if data.is_null() || length > crate::secure::MAX_SECRET {
+        false
+    } else {
+        // SAFETY: data is non-null and Qt lends a live buffer for length bytes.
         let bytes = unsafe { std::slice::from_raw_parts(data, length) };
         std::str::from_utf8(bytes).is_ok_and(|text| {
             // rbw 1.15 consumes only the first Assuan data line. Refuse input
@@ -116,7 +123,7 @@ pub unsafe extern "C" fn pe_insert(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_edit(session: *mut Session, field: usize, operation: i32) {
-    if field <= 1 {
+    if !session.is_null() && field <= 1 {
         // SAFETY: Qt exclusively borrows its live session on the GUI thread.
         let session = unsafe { &mut *session };
         if !session.submitted {
@@ -133,12 +140,12 @@ pub unsafe extern "C" fn pe_edit(session: *mut Session, field: usize, operation:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_rejected(session: *const Session, field: usize) -> bool {
     // SAFETY: Qt borrows its live handle on the GUI thread.
-    field <= 1 && unsafe { (*session).rejected[field] }
+    !session.is_null() && field <= 1 && unsafe { (*session).rejected[field] }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_count(session: *const Session, field: usize, cursor: bool) -> usize {
-    if field > 1 {
+    if session.is_null() || field > 1 {
         return 0;
     }
     // SAFETY: Qt borrows its live handle on the GUI thread.
@@ -152,6 +159,9 @@ pub unsafe extern "C" fn pe_count(session: *const Session, field: usize, cursor:
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_submit(session: *mut Session, accept: bool) -> i32 {
+    if session.is_null() {
+        return -1;
+    }
     // SAFETY: Qt exclusively borrows its live session on the GUI thread.
     let session = unsafe { &mut *session };
     if session.submitted {
@@ -297,5 +307,24 @@ mod tests {
         assert!(insert(&mut session, 0, &"%".repeat(assuan::MAX_DATA / 3)));
         assert!(!insert(&mut session, 0, "x"));
         assert_eq!(unsafe { pe_submit(&mut session, true) }, -2);
+    }
+
+    #[test]
+    fn null_ffi_pointers_are_handled_without_ub() {
+        unsafe {
+            assert!(pe_metadata(std::ptr::null()).is_null());
+            assert!(!pe_insert(std::ptr::null_mut(), 0, std::ptr::null(), 0));
+            pe_edit(std::ptr::null_mut(), 0, 0);
+            assert!(!pe_rejected(std::ptr::null(), 0));
+            assert_eq!(pe_count(std::ptr::null(), 0, false), 0);
+            assert_eq!(pe_submit(std::ptr::null_mut(), true), -1);
+        }
+        let (mut session, _peer) = session(false);
+        unsafe {
+            assert!(pe_insert(&mut session, 0, std::ptr::null(), 0));
+            assert!(!pe_rejected(&session, 0));
+            assert!(!pe_insert(&mut session, 0, std::ptr::null(), 1));
+            assert!(pe_rejected(&session, 0));
+        }
     }
 }

@@ -14,8 +14,10 @@ import termios
 import time
 import unittest
 
-BINARY = str(pathlib.Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else str(
-    pathlib.Path("target/debug/pinentry-omarchy").resolve()
+BINARY = str(
+    pathlib.Path(sys.argv.pop(1)).resolve()
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-")
+    else pathlib.Path("target/debug/pinentry-omarchy").resolve()
 )
 
 

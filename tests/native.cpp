@@ -113,6 +113,13 @@ static void overflowAndReentry(bool repeat) {
   }
   key(first, Qt::Key_U, {}, Qt::ControlModifier);
   require(!first.rejected() && first.count() == 0);
+  // Alt shortcuts must not inject characters, while AltGr (GroupSwitch) must still work.
+  key(first, Qt::Key_X, "x", Qt::AltModifier);
+  require(first.count() == 0);
+  key(first, Qt::Key_At, "@", Qt::GroupSwitchModifier);
+  require(first.count() == 1);
+  key(first, Qt::Key_Backspace);
+  require(first.count() == 0);
   key(first, Qt::Key_unknown, "re-entered");
   if (repeat) {
     require(session.submit(true) == -2);

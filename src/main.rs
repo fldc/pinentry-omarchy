@@ -72,7 +72,10 @@ impl Read for SessionInput {
                     return Ok(length as usize);
                 }
                 let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
                     return Err(error);
                 }
             }
@@ -156,7 +159,7 @@ fn dialog(request: &Value, timeout: Duration, stopped: &AtomicBool) -> io::Resul
     let base = executable
         .parent()
         .ok_or_else(|| invalid("Missing executable directory"))?;
-    // Cargo integration tests run target/debug; installed binaries use sibling qml/.
+    // Cargo integration tests run target/{debug,release}; installed binaries use /usr/lib.
     let module_path = if executable == std::path::Path::new("/usr/bin/pinentry-omarchy") {
         std::path::PathBuf::from("/usr/lib/pinentry-omarchy/qml")
     } else if base
@@ -164,12 +167,19 @@ fn dialog(request: &Value, timeout: Duration, stopped: &AtomicBool) -> io::Resul
         .is_file()
     {
         base.join("qml")
-    } else {
-        let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        if base != project.join("target/debug") && base != project.join("target/release") {
-            return Err(invalid("Native input module is missing"));
-        }
+    } else if matches!(
+        base.file_name().and_then(|name| name.to_str()),
+        Some("debug" | "release")
+    ) && base
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        == Some("target")
+        && let Some(project) = base.parent().and_then(|parent| parent.parent())
+    {
         project.join("qml")
+    } else {
+        return Err(invalid("Native input module is missing"));
     };
     if !module_path
         .join("Omarchy/Pinentry/libpinentrynative.so")
@@ -403,15 +413,23 @@ fn serve(
                 writeln!(output, "OK")?;
             }
             "OPTION" => {
-                if let Some(value) = argument.strip_prefix("timeout=") {
-                    if let Ok(seconds) = value.parse::<u32>() {
+                let option = argument.trim_start_matches(' ');
+                let (name, value) = match option.find(['=', ' ']) {
+                    Some(index) => (
+                        &option[..index],
+                        Some(option[index + 1..].trim_start_matches(' ')),
+                    ),
+                    None => (option, None),
+                };
+                if name == "timeout" {
+                    if let Some(seconds) = value.and_then(|v| v.parse::<u32>().ok()) {
                         timeout = Duration::from_secs(u64::from(seconds));
                         writeln!(output, "OK")?;
                     } else {
                         writeln!(output, "{FAILURE}")?;
                     }
                 } else if matches!(
-                    argument.split('=').next().unwrap_or(""),
+                    name,
                     "ttyname"
                         | "ttytype"
                         | "ttyalert"
@@ -429,8 +447,7 @@ fn serve(
                 }
             }
             command @ ("SETTITLE" | "SETDESC" | "SETPROMPT" | "SETERROR" | "SETOK"
-            | "SETCANCEL" | "SETNOTOK" | "SETREPEAT" | "SETREPEATERROR"
-            | "SETREPEATOK") => {
+            | "SETCANCEL" | "SETREPEAT" | "SETREPEATERROR") => {
                 let key = command[3..].to_ascii_lowercase();
                 let previous = state.insert(key.clone(), Value::String(argument));
                 // Reserve the largest mode and boolean encodings too. A failed
@@ -501,44 +518,83 @@ fn serve(
     Ok(())
 }
 
-fn main() -> io::Result<()> {
-    harden()?;
-    // Select before DirectOutput changes stdout flags or the protocol begins.
-    fallback::select()?;
-    let stopped = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stopped))?;
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopped))?;
-    // SAFETY: stdout remains open for this borrow; DirectOutput restores flags.
-    let stdout = unsafe { BorrowedFd::borrow_raw(libc::STDOUT_FILENO) };
-    let mut output = DirectOutput::new(stdout, &stopped)?;
-    let mut preview = false;
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Serve,
+    Preview,
+    Version,
+    Help,
+}
+
+fn parse_timeout(value: &str) -> io::Result<Duration> {
+    let seconds = value
+        .parse::<u32>()
+        .map_err(|_| invalid("Invalid timeout"))?;
+    Ok(Duration::from_secs(u64::from(seconds)))
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> io::Result<(Mode, Duration)> {
+    let mut mode = Mode::Serve;
     let mut timeout = Duration::from_secs(120);
-    let mut arguments = env::args().skip(1);
+    let mut arguments = args.into_iter();
     while let Some(argument) = arguments.next() {
+        if let Some(value) = argument.strip_prefix("--timeout=") {
+            timeout = parse_timeout(value)?;
+            continue;
+        }
+        if let Some(value) = argument.strip_prefix("-o")
+            && !value.is_empty()
+        {
+            timeout = parse_timeout(value)?;
+            continue;
+        }
         match argument.as_str() {
-            "--preview" => preview = true,
+            "--preview" => mode = Mode::Preview,
             "--timeout" | "-o" => {
-                let seconds = arguments
-                    .next()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .ok_or_else(|| invalid("Invalid timeout"))?;
-                timeout = Duration::from_secs(u64::from(seconds));
+                let value = arguments.next().ok_or_else(|| invalid("Invalid timeout"))?;
+                timeout = parse_timeout(&value)?;
             }
-            "--version" => {
-                writeln!(output, "pinentry-omarchy {}", env!("CARGO_PKG_VERSION"))?;
-                return Ok(());
-            }
-            "--help" | "-h" => {
-                writeln!(output, "pinentry-omarchy [--preview] [--timeout SECONDS]")?;
-                return Ok(());
-            }
+            "--version" => return Ok((Mode::Version, timeout)),
+            "--help" | "-h" => return Ok((Mode::Help, timeout)),
             // Pinentry callers may pass display/tty options; UI uses the session environment.
             _ => {}
         }
     }
-    let result = if preview {
+    Ok((mode, timeout))
+}
+
+fn main() -> io::Result<()> {
+    harden()?;
+    // Select before DirectOutput changes stdout flags or the protocol begins.
+    fallback::select()?;
+    let (mode, timeout) = parse_args(env::args().skip(1))?;
+    match mode {
+        Mode::Version => {
+            writeln!(
+                io::stdout(),
+                "pinentry-omarchy {}",
+                env!("CARGO_PKG_VERSION")
+            )?;
+            return Ok(());
+        }
+        Mode::Help => {
+            writeln!(
+                io::stdout(),
+                "pinentry-omarchy [--preview] [--timeout SECONDS]"
+            )?;
+            return Ok(());
+        }
+        Mode::Preview | Mode::Serve => {}
+    }
+    let stopped = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stopped))?;
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopped))?;
+    let result = if mode == Mode::Preview {
         dialog(&json!({"mode":"getpin", "title":"Pinentry preview", "desc":"Preview only — do not enter a real password.", "prompt":"Master password:"}), timeout, &stopped).map(|_| ())
     } else {
+        // SAFETY: stdout remains open for this borrow; DirectOutput restores flags.
+        let stdout = unsafe { BorrowedFd::borrow_raw(libc::STDOUT_FILENO) };
+        let output = DirectOutput::new(stdout, &stopped)?;
         serve(
             io::BufReader::new(SessionInput(Arc::clone(&stopped))),
             output,
@@ -627,6 +683,50 @@ mod tests {
     #[test]
     fn unsupported_commands_fail() {
         assert!(run("BOGUS\n", None).0.contains(UNKNOWN));
+        assert!(run("SETNOTOK No\n", None).0.contains(UNKNOWN));
+        assert!(run("SETREPEATOK Match\n", None).0.contains(UNKNOWN));
+    }
+
+    #[test]
+    fn options_support_equals_and_space_separators() {
+        let mut output = Vec::new();
+        let mut observed_timeouts = Vec::new();
+        serve(
+            "OPTION timeout=15\nGETPIN\nOPTION timeout 0\nGETPIN\nOPTION ttyname /dev/pts/1\nOPTION grab\nOPTION timeout\nOPTION bogus 1\n"
+                .as_bytes(),
+            &mut output,
+            Duration::from_secs(120),
+            |_, timeout| {
+                observed_timeouts.push(timeout);
+                Ok(Response::cancelled())
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(
+            observed_timeouts,
+            vec![Duration::from_secs(15), Duration::from_secs(0)]
+        );
+        assert!(text.contains(FAILURE));
+        assert!(text.contains("ERR 83886254 Unknown option"));
+    }
+
+    #[test]
+    fn cli_parses_timeout_variants() {
+        assert_eq!(
+            parse_args(["--timeout".into(), "0".into()]).unwrap(),
+            (Mode::Serve, Duration::from_secs(0))
+        );
+        assert_eq!(
+            parse_args(["--timeout=45".into()]).unwrap(),
+            (Mode::Serve, Duration::from_secs(45))
+        );
+        assert_eq!(
+            parse_args(["-o10".into(), "--preview".into()]).unwrap(),
+            (Mode::Preview, Duration::from_secs(10))
+        );
+        assert!(parse_args(["--timeout=bad".into()]).is_err());
+        assert!(parse_args(["-obad".into()]).is_err());
     }
 
     #[test]

@@ -8,16 +8,18 @@ use std::path::Path;
 use std::process::Command;
 
 fn display_available(runtime: Option<&OsStr>, display: Option<&OsStr>) -> io::Result<bool> {
+    // The graphical backend requires XDG_RUNTIME_DIR for its private socket.
+    let Some(runtime) = runtime.filter(|value| !value.is_empty()) else {
+        return Ok(false);
+    };
     let Some(display) = display.filter(|value| !value.is_empty()) else {
         return Ok(false);
     };
     let display = Path::new(display);
     let socket = if display.is_absolute() {
         display.to_path_buf()
-    } else if let Some(runtime) = runtime.filter(|value| !value.is_empty()) {
-        Path::new(runtime).join(display)
     } else {
-        return Ok(false);
+        Path::new(runtime).join(display)
     };
     match connect_display(&socket) {
         Ok(_) => Ok(true),
@@ -127,13 +129,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("wayland-1");
         let _listener = UnixListener::bind(&socket).unwrap();
-        assert!(
-            display_available(
-                Some(directory.path().as_os_str()),
-                Some(OsStr::new("wayland-1"))
-            )
-            .unwrap()
-        );
-        assert!(display_available(None, Some(socket.as_os_str())).unwrap());
+        let runtime = Some(directory.path().as_os_str());
+        assert!(display_available(runtime, Some(OsStr::new("wayland-1"))).unwrap());
+        assert!(display_available(runtime, Some(socket.as_os_str())).unwrap());
+        // Even an absolute Wayland display cannot launch the UI without XDG_RUNTIME_DIR.
+        assert!(!display_available(None, Some(socket.as_os_str())).unwrap());
+        assert!(!display_available(Some(OsStr::new("")), Some(socket.as_os_str())).unwrap());
     }
 }

@@ -21,7 +21,7 @@ ShellRoot {
   readonly property color borderColor: token("polkit.border", accent)
   readonly property color errorColor: token("polkit.text-error", palette.red || "#e06060")
   readonly property string fontFamily: "JetBrainsMono Nerd Font"
-  readonly property int fontSize: Number(token("font.icon-large", 22))
+  readonly property int fontSize: Math.round(numberToken("font.icon-large", 22, 8))
 
   SecureSession { id: secureSession }
   Component.onCompleted: {
@@ -37,6 +37,15 @@ ShellRoot {
     return value === undefined ? fallback : value
   }
 
+  function numberToken(key, fallback, min) {
+    const value = Number(token(key, fallback))
+    return Number.isFinite(value) && value >= min ? value : fallback
+  }
+
+  function label(value, fallback) {
+    return value ? value.replace(/_(.)/g, "$1") : fallback
+  }
+
   function parseTheme(text) {
     const result = {}
     let section = ""
@@ -44,7 +53,14 @@ ShellRoot {
       const header = line.match(/^\s*\[([\w-]+)\]/)
       if (header) { section = header[1] + "."; continue }
       const entry = line.match(/^\s*([\w-]+)\s*=\s*(?:"([^"]*)"|([0-9.]+))/)
-      if (entry) result[section + entry[1]] = entry[2] !== undefined ? entry[2] : Number(entry[3])
+      if (entry) {
+        if (entry[2] !== undefined) {
+          result[section + entry[1]] = entry[2]
+        } else {
+          const parsed = Number(entry[3])
+          if (Number.isFinite(parsed)) result[section + entry[1]] = parsed
+        }
+      }
     }
     return result
   }
@@ -102,9 +118,16 @@ ShellRoot {
     Rectangle {
       anchors.fill: parent
       color: root.token("polkit.scrim", root.background)
-      opacity: Number(root.token("polkit.scrim-alpha", 0.5))
+      opacity: Math.min(1, root.numberToken("polkit.scrim-alpha", 0.5, 0))
     }
-    MouseArea { anchors.fill: parent; onClicked: password.forceActiveFocus() }
+    MouseArea {
+      anchors.fill: parent
+      onClicked: {
+        if (!root.passwordMode) confirmation.forceActiveFocus()
+        else if (root.repeatMode && repeatPassword.activeFocus) repeatPassword.forceActiveFocus()
+        else password.forceActiveFocus()
+      }
+    }
 
     Rectangle {
       id: card
@@ -173,6 +196,7 @@ ShellRoot {
               font.family: root.fontFamily
               font.pixelSize: root.fontSize
               clip: true
+              onChanged: root.mismatch = false
               onAccepted: root.repeatMode ? repeatPassword.forceActiveFocus() : root.send("accept")
               onCancelled: root.send("cancel")
               onNextField: root.repeatMode ? repeatPassword.forceActiveFocus() : password.forceActiveFocus()
@@ -205,6 +229,7 @@ ShellRoot {
             font.family: root.fontFamily
             font.pixelSize: root.fontSize
             clip: true
+            onChanged: root.mismatch = false
             onAccepted: root.send("accept")
             onCancelled: root.send("cancel")
             onNextField: password.forceActiveFocus()
@@ -225,7 +250,7 @@ ShellRoot {
         Text {
           width: parent.width
           visible: text.length > 0
-          text: root.inputRejected ? qsTr("Password is too long or contains unsupported input. Press Ctrl+U in that field and re-enter it.") : root.mismatch ? (root.request.repeaterror || qsTr("Passwords do not match")) : (root.request ? (root.request.error || "") : "")
+          text: root.inputRejected ? qsTr("Password is too long or contains unsupported input. Press Ctrl+U in that field and re-enter it.") : root.mismatch ? ((root.request && root.request.repeaterror) || qsTr("Passwords do not match")) : (root.request ? (root.request.error || "") : "")
           textFormat: Text.PlainText
           color: root.errorColor
           font.family: root.fontFamily
@@ -236,7 +261,7 @@ ShellRoot {
           visible: !root.passwordMode
           spacing: 16
           Repeater {
-            model: root.request && (root.request.mode === "message" || root.request.oneButton) ? ["accept"] : ["accept", "cancel"]
+            model: !root.request ? [] : ((root.request.mode === "message" || root.request.oneButton) ? ["accept"] : ["accept", "cancel"])
             Rectangle {
               required property string modelData
               width: buttonLabel.implicitWidth + 24
@@ -247,7 +272,7 @@ ShellRoot {
               Text {
                 id: buttonLabel
                 anchors.centerIn: parent
-                text: parent.modelData === "accept" ? (root.request.ok || qsTr("OK")) : (root.request.cancel || qsTr("Cancel"))
+                text: parent.modelData === "accept" ? root.label(root.request && root.request.ok, qsTr("OK")) : root.label(root.request && root.request.cancel, qsTr("Cancel"))
                 textFormat: Text.PlainText
                 color: mouse.containsMouse ? root.background : root.foreground
                 font.family: root.fontFamily

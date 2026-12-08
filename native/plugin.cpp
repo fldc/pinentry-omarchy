@@ -34,9 +34,27 @@ public:
     emit cleared();
     return result;
   }
+  void watchWindow(QQuickWindow *window) {
+    if (!window || watchedWindow == window) return;
+    QObject::disconnect(activeConnection);
+    watchedWindow = window;
+    seenActive = window->isActive();
+    activeConnection = connect(window, &QWindow::activeChanged, this, [this, window] {
+      if (window->isActive()) seenActive = true;
+      else if (seenActive && handle) {
+        // Do not retain a half-entered secret across a lock or focus takeover.
+        submit(false);
+        QCoreApplication::quit();
+      }
+    });
+  }
   void *handle;
 signals:
   void cleared();
+private:
+  QPointer<QQuickWindow> watchedWindow;
+  QMetaObject::Connection activeConnection;
+  bool seenActive = false;
 };
 
 // Only bullet counts leave this item. There is deliberately no text property,
@@ -57,26 +75,25 @@ public:
     setActiveFocusOnTab(true);
     connect(this, &QQuickItem::activeFocusChanged, this, [this] { update(); });
     connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
-      if (!window) return;
-      seenActive = window->isActive();
-      connect(window, &QWindow::activeChanged, this, [this, window] {
-        if (window->isActive()) seenActive = true;
-        else if (seenActive && session) {
-          // Do not retain a half-entered secret across a lock or focus takeover.
-          session->submit(false);
-          QCoreApplication::quit();
-        }
-      });
+      if (session && window) session->watchWindow(window);
     });
   }
   void componentComplete() override {
     QQuickPaintedItem::componentComplete();
-    if (session) connect(session, &SecureSession::cleared, this, [this] { emit changed(); update(); });
+    if (session && window()) session->watchWindow(window());
   }
   int count() const { return session && session->handle ? int(pe_count(session->handle, field, false)) : 0; }
   bool rejected() const { return session && session->handle && pe_rejected(session->handle, field); }
   SecureSession *sessionObject() const { return session.data(); }
-  void setSessionObject(SecureSession *value) { session = value; }
+  void setSessionObject(SecureSession *value) {
+    if (session == value) return;
+    QObject::disconnect(clearedConnection);
+    session = value;
+    if (session) {
+      clearedConnection = connect(session, &SecureSession::cleared, this, [this] { emit changed(); update(); });
+      if (window()) session->watchWindow(window());
+    }
+  }
   void paint(QPainter *painter) override {
     painter->setFont(font);
     painter->setPen(color);
@@ -114,7 +131,7 @@ protected:
     }
     if ((event->modifiers() & Qt::ControlModifier) && key == Qt::Key_U) operation = 6;
     if (operation >= 0) pe_edit(session->handle, field, operation);
-    else if (!(event->modifiers() & (Qt::ControlModifier | Qt::MetaModifier)) && !event->text().isEmpty()) {
+    else if (!(event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) && !event->text().isEmpty()) {
       QByteArray text = event->text().toUtf8();
       pe_insert(session->handle, field, reinterpret_cast<const unsigned char *>(text.constData()), size_t(text.size()));
       // This transient key-event conversion never contains accumulated input.
@@ -132,10 +149,10 @@ signals:
   void nextField();
 private:
   QPointer<SecureSession> session;
+  QMetaObject::Connection clearedConnection;
   int field = 0;
   QColor color = Qt::white;
   QFont font;
-  bool seenActive = false;
 };
 
 class PinentryPlugin : public QQmlExtensionPlugin {

@@ -89,7 +89,7 @@ impl Secret {
     }
 
     pub fn insert(&mut self, text: &str) -> bool {
-        if text.contains('\0') || self.length + text.len() > MAX_SECRET {
+        if text.contains('\0') || text.len() > MAX_SECRET - self.length {
             return false;
         }
         let cursor = self.cursor;
@@ -215,7 +215,13 @@ pub fn verify_peer(stream: &UnixStream, uid: u32, pid: u32) -> io::Result<()> {
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
-    if credentials.uid != uid || credentials.pid as u32 != pid {
+    if length as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated peer credentials",
+        ));
+    }
+    if credentials.uid != uid || credentials.pid <= 0 || credentials.pid as u32 != pid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Unexpected socket peer",
